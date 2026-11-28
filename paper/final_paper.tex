@@ -1,0 +1,436 @@
+\RequirePackage[T1]{fontenc}
+\documentclass[conference,letterpaper]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,booktabs,graphicx}
+\usepackage[hidelinks]{hyperref}
+\urlstyle{same}
+\title{Output-Column Reuse in a Coherent GEMM Accelerator:
+Tile Width and Memory-System Effects}
+\author{\IEEEauthorblockN{Yasir Mahmud, Rasin Mohammed Ihtemam, and Mohyeu Hussain}
+\IEEEauthorblockA{EEL 5764: Computer Architecture\\Fall 2026}}
+\input{result_macros.tex}
+\begin{document}
+\maketitle
+\begin{abstract}
+Reusing an operand inside an accelerator reduces the loads written in its
+source code, but it need not reduce memory traffic or shorten the time its
+host waits. We study this gap for integer matrix multiplication (GEMM) in
+gem5-Aladdin, with output-column widths 1, 2, and 4, a coherent accelerator
+cache, and a bounded request queue. On a first call, wider tiles reduce
+datapath and host-observed offload latency, but whole-program gains stay
+below 0.5\%.
+At $N=24$, a passive observer shows that connected-graph $A$ loads fall with
+width while accepted cache requests do not. The width benefit grows with the
+cache-request issue limit, which is consistent with our hypothesis that a
+tight interface suppresses it. Modeled area depends on how many multipliers
+the scheduler allocates, which differs by workload size. Repeated-call
+experiments expose cache-history effects and the limits of trace replay.
+\end{abstract}
+\begin{IEEEkeywords}
+GEMM, accelerator dataflow, cache coherence, gem5-Aladdin,
+memory interfaces, pre-RTL modeling.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\subsection{Why the Problem Matters}
+Matrix multiplication is the dominant operation of many machine-learning,
+signal-processing, and scientific workloads, and it is the core of
+production accelerators such as Google's Tensor Processing
+Unit~\cite{tpu}. Its arithmetic is regular and easy to replicate. Supplying
+operands is harder: moving data can cost far more energy than computing on
+it~\cite{horowitz}, so accelerator designs organize their dataflow to reuse
+values already fetched~\cite{eyeriss}. We study timing and modeled area, not
+energy, but the same design question applies: which reuse survives the rest
+of the system?
+
+An accelerator attached to a host does not run in isolation. It shares
+coherent memory with the processor, reaches it through a finite queue and
+issue interface, and must be invoked and waited for. A transformation that
+looks beneficial in the source code can be absorbed at any of these
+boundaries: the compiler or scheduler may already remove redundant work, the
+cache queue may merge repeated loads, and invocation overhead may hide a
+faster datapath. A designer who judges a dataflow by operation counts or
+datapath cycles alone may therefore spend area on parallelism that the
+application never sees.
+
+\subsection{Problem and Research Questions}
+The architectural problem is to determine when sharing an operand across
+adjacent GEMM outputs pays off in a coherent system. The baseline computes
+one output $C_{ij}=\sum_k A_{ik}B_{kj}$ at a time (width $w=1$). Widths
+$w=2,4$ update $w$ adjacent columns together, sharing each $A_{ik}$ value
+across $w$ accumulators. Source-level $A$ loads fall from $N^3$ to $N^3/w$;
+$B$ loads, products, and accumulation updates remain $N^3$, with $N^2$
+output stores. We ask:
+\begin{enumerate}
+\item How does width change datapath, offload, and whole-program latency,
+and at what modeled area?
+\item Do fewer source loads produce fewer cache requests?
+\item Does a tighter cache-request issue limit suppress the width benefit?
+\end{enumerate}
+Our hypothesis for the third question was that wider tiles expose
+concurrency that a tighter interface cannot service, so width and issue
+capacity interact.
+
+We build the three kernels, make the accelerator's request queue finite,
+add passive instrumentation that follows operations from the dependence
+graph to the cache, and measure width, matrix size, issue limit, and
+repeated invocation in a full-system simulator with elementwise output
+checks.
+
+\section{Design and Implementation}
+Aladdin models accelerators from dynamic data-dependence graphs before RTL
+generation~\cite{aladdin}: an instrumented program records a trace, and the
+simulator builds a graph from it and schedules the graph under resource
+constraints. gem5-Aladdin couples this model to gem5's processor and
+memory-system simulation~\cite{gem5aladdin}.
+
+\subsection{Kernels}
+Figure~\ref{fig:kernels} shows the loop bodies. The $w=4$ kernel loads
+$A_{ik}$ once into a scalar and keeps four independent sums; $w=2$ keeps
+two. All kernels use 32-bit integers, 64-byte-aligned arrays, and the same
+deterministic inputs, $A_t=(t \bmod 7)-3$ and $B_t=(t \bmod 5)-2$ for linear
+index $t$. $N$ must be divisible by $w$. The host maps $A$, $B$, and $C$ to
+the accelerator, which reaches all three through its cache, and then invokes
+it and blocks until it returns. We give Aladdin no loop-unrolling or
+pipelining directives, so the three configurations differ in their source
+loops rather than in hardware pragmas.
+
+\begin{figure}[!t]
+\footnotesize
+\begin{verbatim}
+// w = 1
+for (i...) for (j = 0; j < N; j++) {
+  int sum = 0;
+  for (k...) sum += A[i*N+k] * B[k*N+j];
+  C[i*N+j] = sum;
+}
+// w = 4
+for (i...) for (j = 0; j < N; j += 4) {
+  int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  for (k...) {
+    int a = A[i*N+k];          // shared load
+    s0 += a * B[k*N+j];
+    s1 += a * B[k*N+j+1];
+    s2 += a * B[k*N+j+2];
+    s3 += a * B[k*N+j+3];
+  }
+  C[i*N+j]   = s0;  C[i*N+j+1] = s1;
+  C[i*N+j+2] = s2;  C[i*N+j+3] = s3;
+}
+\end{verbatim}
+\caption{Baseline and width-4 kernels (loop bounds abbreviated).}
+\label{fig:kernels}
+\end{figure}
+
+\subsection{Simulated System}
+Figure~\ref{fig:architecture} and Table~\ref{tab:config} describe the system,
+built from the public gem5-Aladdin and Aladdin
+sources~\cite{gem5code,aladdincode}. We vary the output-column width and the
+number of cache requests the accelerator may issue per cycle, holding the
+remaining configuration fixed.
+
+\begin{figure*}[!t]\centering
+\includegraphics[width=0.74\linewidth]{figures/architecture.pdf}
+\caption{Overall simulated architecture. The host invokes the trace-driven GEMM accelerator, whose datapath accesses shared arrays through a bounded request queue and private coherent cache. Solid arrows show bidirectional memory traffic; dashed arrows show invocation and trace inputs. Tile width and request issue limit are the experimental variables.}\label{fig:architecture}
+\end{figure*}
+
+\begin{table}[!t]\centering
+\caption{Fixed simulator configuration.}\label{tab:config}
+\footnotesize
+\begin{tabular}{ll}\toprule
+Host CPU & x86 out-of-order (DerivO3CPU), 2 GHz \\
+ & 8-wide, 192-entry ROB, 32-entry LQ and SQ \\
+Host L1 & 64 kB data, 32 kB instruction \\
+Shared L2 & 2 MB, 8-way \\
+Coherence & Ruby two-level MESI \\
+Memory & 1 GB DDR3-1600 \\
+Clocks & Accelerator, system, Ruby: 1 GHz \\
+Accelerator cache & 32 kB, 4-way, 64-byte lines \\
+Request queue & 32 entries \\
+Issue limit & 4 per cycle (1, 2, 4 in the sweep) \\
+Accelerator TLB & 64 entries, 100-cycle miss \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Simulator Modifications}
+\textbf{Finite request queue.} In the Aladdin revision we use, the queue's
+full test only printed a warning and returned false, so the configured
+capacity was not enforced. A study of interface limits needs that limit, so
+we patched the test to compare occupancy with capacity and added the missing
+allocation-failure retry on a second memory path (ACP). The reported runs
+issue no ACP requests. The same patched build serves every width.
+
+\textbf{Passive observer.} Aggregate statistics cannot say which array a
+request belongs to, so we added counters to a separate simulator build. They
+record graph nodes before and after Aladdin's optimization passes. A backward
+traversal from the value operand of each $C$ store separates GEMM products
+and additions from address arithmetic. Array identity is recovered from
+address ranges. At the cache interface the observer counts queue
+allocations, loads joining an existing entry, accepted and returned requests,
+and cycles blocked by the issue limit or a full queue. No scheduling decision
+reads these counters. Instrumented and reference runs used the same traces and
+executables and produced matching simulated statistics.
+
+\textbf{Issue-limit sweep.} We change only the cache-bandwidth setting
+(1, 2, or 4 requests per cycle) and reuse one trace per kernel, so the graph
+is identical across the three limits. This varies request throughput; it
+does not model DRAM bandwidth or the area or energy of extra cache ports.
+
+\subsection{Measurement and Correctness}
+Each point is built three ways. The \emph{full} build compares every element
+of $C$ with a CPU reference. The \emph{program} build times the whole run,
+replacing that comparison with a checksum. The \emph{invocation} build resets
+simulator statistics immediately before the accelerator call and dumps them
+after the host returns. \emph{Datapath} time is Aladdin's cycle count at
+1 ns per cycle. \emph{Offload} time runs from invocation through datapath
+completion to host return. \emph{CPU speedup} divides the whole-program time
+of the same kernel on the CPU by that of the accelerated program. Area is the
+model's pre-RTL sum of functional-unit and memory estimates.
+
+Table~\ref{tab:matrix} lists the experiments. Scripts pin the simulator
+sources (gem5-Aladdin \texttt{d4efbee}, Aladdin \texttt{448b8f4}) and a
+container image, and regenerate traces and programs for each point.
+Validators reject failed checks, missing stages, trace or checksum
+mismatches, and unintended configuration changes.
+
+\begin{table}[!t]\centering
+\caption{Experiment suite: 107 simulator executions.}\label{tab:matrix}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llr}\toprule
+Experiment & Coverage & Runs \\ \midrule
+Size and width & $N=8,16,24,32$; $w=1,2,4$ & 60 \\
+Issue limit & $N=24$; $w=1,4$; limits 1, 2, 4 & 20 \\
+Passive observer & $N=24$; all widths; observer/reference & 12 \\
+Repeated calls & $N=24$; 3 calls; checked/timed & 12 \\
+Independent inputs & $N=24$; all widths; 3 calls & 3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Width, Size, and Modeled Area}
+\input{width_table.tex}
+\begin{figure*}[!t]\centering
+\includegraphics[width=0.76\linewidth]{figures/width_latency.pdf}
+\caption{Width versus latency, compared separately at each matrix size.}\label{fig:width}
+\end{figure*}
+
+\input{resource_table.tex}
+\begin{figure*}[!t]\centering
+\includegraphics[width=0.76\textwidth]{figures/latency_area.pdf}
+\caption{Offload latency versus total modeled area, with functional-unit and memory estimates shown below. Crosses denote dominated points; hatched bars show memory area. The $N=24$ area axis spans less than 0.4\%.}\label{fig:area}
+\end{figure*}
+\begin{figure}[!t]\centering
+\includegraphics[width=0.72\columnwidth]{figures/cpu_speedup_size.pdf}
+\caption{Same-kernel whole-program CPU speedup across all four matrix sizes. Color, line style, and marker distinguish tile widths.}\label{fig:cpu}
+\end{figure}
+
+\subsection{Latency}
+Table~\ref{tab:width} and Fig.~\ref{fig:width} show that latency falls with
+width, with diminishing returns. From width 1 to width 4, datapath time falls
+by 22.0\% at $N=24$ and 29.8\% at $N=32$, but offload time falls by only
+11.8\% and 25.1\%. At $N=24$, offload exceeds datapath time by the same
+1,251 ns at every width, which dilutes the percentage gain. At $N=32$ that
+offset is 1,479 ns for width 1 and 1,240 ns for widths 2 and 4, so 239 ns of
+width 4's 1,082 ns offload saving comes from outside the datapath. We have
+not isolated the cause of this difference.
+
+\subsection{Area}
+Table~\ref{tab:resource} relates area to the graph and to allocated
+resources. Wider kernels have smaller graphs, mainly because they carry fewer
+address-arithmetic and load operations. Memory area is the same at all six
+points. Total
+area therefore follows functional-unit area, and that follows the number of
+multipliers Aladdin reports.
+
+At $N=24$ all widths receive 72 multipliers, and total areas differ by less
+than 0.4\%. We treat them as equal: width 4 gives the lowest latency at
+essentially no area difference. At $N=32$ width 1 receives 47 multipliers
+while widths 2 and 4 receive 96. Compared with width 1, width 4 lowers offload
+time by 25.1\% and raises total area by 27.7\%, so both remain reasonable
+choices; width 2 is slower than width 4 and slightly larger
+(Fig.~\ref{fig:area}). The multiplier counts explain the area difference, but
+not why the schedule reaches a lower peak for width 1 only at $N=32$.
+
+\subsection{Whole Program}
+The same-kernel CPU comparisons in Fig.~\ref{fig:cpu} show that
+width 4 is slower than the CPU at $N=8$ (\SpeedupEight$\times$) and
+$N=16$ (\SpeedupSixteen$\times$), but faster at $N=24$ (\SpeedupTwentyFour$\times$) and
+$N=32$ (\SpeedupThirtyTwo$\times$). The crossover thus lies between $N=16$
+and $N=24$. Width matters much less than size: width-4 whole-program
+reductions relative to width 1 are \ProgramReductionEight\%, \ProgramReductionSixteen\%, and \ProgramReductionTwentyFour\% at
+$N=8,16,24$, and \ProgramReductionThirtyTwo\% at $N=32$. The reason is scale.
+At $N=24$ one offload takes about 2.7~$\mu$s of a program of about
+61~$\mu$s, so even an 11.8\% offload saving moves the total by less than 1\%.
+
+\begin{figure*}[!t]\centering
+\includegraphics[width=\linewidth]{figures/bandwidth_sensitivity.pdf}
+\caption{Issue-limit study at $N=24$ and widths 1 and 4. The issue limit is 1, 2, or 4 requests per accelerator cycle. Cache access and queue latencies are means. Cache capacity, queue size, traces, and timing boundaries are fixed.}\label{fig:bandwidth}
+\end{figure*}
+
+\section{From Graph Operations to Memory Requests}
+\input{graph_table.tex}
+Table~\ref{tab:graph} connects source and graph operations to accepted
+requests at $N=24$. Connected $A$ loads retain the source reduction after
+optimization, while products and accumulation adds remain \GraphProducts{}
+and \GraphAdds{}, respectively, for every width. The reuse is therefore real
+inside the accelerator. Nevertheless all three widths accept and return
+\AcceptedALoads{} $A$ loads, \AcceptedBLoads{} $B$ loads, and
+\AcceptedCStores{} $C$ stores. The cache queue merges loads to the same line:
+36 is the number of 64-byte lines in one $24\times24$ matrix. The queue was
+already removing the redundant traffic that output-column reuse targets,
+which answers our second question in the negative.
+
+\input{cache_table.tex}
+Table~\ref{tab:cache} extends the aggregate counters to $N=32$, where the
+three matrices occupy 12 kB, still below the cache capacity. Loads (128) and
+demand misses (192) are again identical across widths and scale with the
+64 lines per matrix. The store counter reads 1,039 although $C$ has 1,024
+elements; the observer did not cover $N=32$, and we have not traced the
+extra counts.
+
+If traffic is unchanged, why are wider tiles faster? Mean cache access and
+queue times fall as width grows at both sizes. In the observer runs,
+queue-full blocked cycles are \QueueBlockedCycles{} for widths 1, 2, and 4,
+and issue-limit blocked cycles are \IssueBlockedCycles{}. Connected index
+additions also drop from 42,648 to 10,680 between widths 1 and 4, and
+connected nodes from 170,042 to 95,738. These observations point to less
+address work and different scheduling pressure on the interface. They are
+associations, and we do not establish a single latency bottleneck.
+
+The demand-miss totals do not partition compulsory, capacity, conflict, or
+coherence causes: the L1 protocol counts a miss both for an absent line and
+for a store upgrade from Shared to Modified, and request aliasing means
+protocol actions need not equal datapath responses. Global Ruby latency
+histograms include CPU traffic, and the queue-time statistic excludes
+successfully retried requests.
+
+\section{Issue Limit and the Hypothesis}
+In the issue-limit experiment (Fig.~\ref{fig:bandwidth}), width-4 offload
+reductions relative to the matched width-1 point are \IssueLimitBenefits{}
+at issue limits 1, 2, and 4. The benefit therefore grows as the interface is
+relaxed, and a limit of one request per cycle removes more than half of it.
+This is consistent with our hypothesis. Mean queue time points the same way:
+at limit 1 width 4 waits longer than width 1 (40.1 versus 37.1 ns), whereas
+at limit 4 it waits less (21.8 versus 30.1 ns). Yet width 4 remains faster at
+every limit, so the tight interface reduces the benefit without eliminating
+it.
+
+Across all six points, completion time exceeds datapath duration by
+\CompletionResidualNs{} ns and host return takes \HostReturnNs{} ns, so
+offload time equals datapath time plus \OffloadResidualUs{}~$\mu$s. This
+measured offset has not been causally decomposed. At limit 4, both widths
+reproduce the offload times of the size and width experiment. The evidence
+for the interaction covers two widths and one matrix size, with one
+deterministic simulation per point.
+
+\section{Repeated Calls and Replay Limits}
+A trace-driven accelerator model raises a correctness question: what happens
+when inputs change after the trace is recorded? We invoke each kernel three
+times at $N=24$. Inputs either stay unchanged or follow the mutation used to
+generate the trace, which increments one element of $A$ before each call.
+Each case uses the same trace in a harness that checks every call and a timed
+harness that checks only the final output. Full checking between calls reads
+$A$, $B$, and $C$ and runs CPU GEMM, changing the next call's cache and
+coherence state even though its runtime lies outside the offload interval.
+
+\input{warm_table.tex}
+Table~\ref{tab:warm} shows that later invocations are much shorter in the
+timed harness, while checking between calls produces a different latency
+pattern. Checker work, input mutation, node ordering, and scheduler state all
+affect this comparison, so the improvement cannot be attributed solely to a
+warm cache. The unchanged-input case separates mutation from repetition.
+Notably, the width ordering seen on the first call largely disappears on
+later timed calls, so the first-call results should not be extrapolated to
+repeated use.
+
+All per-call checks pass when runtime mutations match trace generation, and
+timed runs pass a final checksum; this does not verify every intermediate
+timed output. We then changed the inputs in a different pattern from the one
+traced. The runs completed normally but produced 20, 24, and 19 wrong output
+elements on the three calls, identically at every width. These runs are
+excluded from performance comparisons. The model supports the tested
+trace-matched inputs only, and a study that checked completion alone would
+have missed this.
+
+\section{Changes from the Proposal and Limitations}
+We completed the proposed width and issue-limit grids, small-size CPU
+comparisons, elementwise checks, and repeated-call tests. We went further in
+two places: all widths cover all four sizes, and the passive observer adds
+per-array request attribution that the proposal had left as future
+diagnostic work. Two items differ from what the proposal described.
+First, we proposed paired rebuilds to assess whether modeled area repeats,
+and did not complete them for the final experiment suite. We verified only
+that the three builds of each $N=24$ and $N=32$ point report identical area,
+which does not establish rebuild repeatability. Area differences, especially
+the sub-0.4\% differences at $N=24$, should be read with this limit. Second,
+cache misses are not classified by cause; the proposal had also noted that
+this needs further instrumentation.
+
+The study covers small deterministic integer GEMM workloads in a
+trace-driven model. It does not establish behavior for larger matrices that
+exceed the cache, for inference workloads, or for arbitrary runtime inputs.
+Area estimates are pre-RTL, and the issue-limit experiment does not price
+cache ports.
+
+\section{Conclusion}
+Output-column reuse shortens the accelerator's first call at every size we
+tested, but what the application sees depends on the surrounding system.
+Offload
+latency improves by 11.8\% at $N=24$ and 25.1\% at $N=32$ for width 4, while
+whole-program time improves by less than 0.5\%. The reuse survives
+optimization in the dependence graph but does not reduce accepted cache
+traffic, because the request queue already merges those loads. A tighter
+issue limit lowers the width benefit from 11.8\% to 4.6\%. The area cost is
+negligible at $N=24$ and 27.7\% at $N=32$, following the multipliers the
+scheduler allocates. Tile width should therefore be chosen against workload
+size, the memory interface, and whole-program performance together, not from
+source operation counts or datapath cycles alone.
+
+\section*{Code Availability}
+A reproduction package with the kernels, simulator patches, experiment
+scripts, and the data behind the result tables and plots is
+available~\cite{package}.
+
+\begin{thebibliography}{8}
+\interlinepenalty=10000
+\bibitem{tpu}
+N. P. Jouppi \emph{et al.}, ``In-datacenter performance analysis of a tensor
+processing unit,'' in \emph{Proc. 44th Annual Int. Symp. Computer
+Architecture (ISCA)}, 2017, pp. 1--12.
+\bibitem{horowitz}
+M. Horowitz, ``Computing's energy problem (and what we can do about it),''
+in \emph{IEEE Int. Solid-State Circuits Conf. (ISSCC) Dig. Tech. Papers},
+2014, pp. 10--14.
+\bibitem{eyeriss}
+Y.-H. Chen, J. Emer, and V. Sze, ``Eyeriss: A spatial architecture for
+energy-efficient dataflow for convolutional neural networks,'' in
+\emph{Proc. 43rd Annual Int. Symp. Computer Architecture (ISCA)}, 2016,
+pp. 367--379.
+\bibitem{aladdin}
+Y. S. Shao, B. Reagen, G.-Y. Wei, and D. Brooks,
+``Aladdin: A pre-RTL, power-performance accelerator simulator enabling
+large design space exploration of customized architectures,''
+in \emph{Proc. 41st ACM/IEEE Int. Symp. Computer Architecture (ISCA)}, 2014,
+pp. 97--108.
+\bibitem{gem5aladdin}
+Y. S. Shao, S. L. Xi, V. Srinivasan, G.-Y. Wei, and D. Brooks,
+``Co-designing accelerators and SoC interfaces using gem5-Aladdin,''
+in \emph{Proc. 49th Annual IEEE/ACM Int. Symp. Microarchitecture (MICRO)},
+2016, pp. 1--12.
+\bibitem{gem5code}
+Harvard Architecture, Circuits and Compilers, ``gem5-Aladdin SoC
+simulator,'' source repository. Accessed: Sep. 30, 2026. [Online].
+Available: \url{https://github.com/harvard-acc/gem5-aladdin}
+\bibitem{aladdincode}
+Harvard Architecture, Circuits and Compilers, ``Aladdin: A pre-RTL,
+power-performance model for fixed-function accelerators,'' source
+repository. Accessed: Sep. 30, 2026. [Online]. Available:
+\url{https://github.com/harvard-acc/ALADDIN}
+\bibitem{package}
+Y. Mahmud, R. M. Ihtemam, and M. Hussain, ``Output-column reuse GEMM
+accelerator: Reproduction package,'' source repository, 2026. [Online].
+Available: \url{https://github.com/rasinuf-25/gemm-reuse-reproduce}
+\end{thebibliography}
+\end{document}

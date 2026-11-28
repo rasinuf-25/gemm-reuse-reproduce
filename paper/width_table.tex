@@ -1,0 +1,17 @@
+\begin{table}[!t]
+\centering
+\caption{Main width comparison at $N=24$ and $N=32$. Functional-unit and memory estimates are separate.}
+\label{tab:width}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rrrrrrr}\toprule
+$N$ & $w$ & \shortstack{Datapath\\(ns)} & \shortstack{Offload\\(ns)} & \shortstack{CPU speedup\\($\times$)} & \shortstack{FU area\\(mm$^2$)} & \shortstack{Memory area\\(mm$^2$)} \\ \midrule
+24 & 1 & 1452 & 2703 & 1.163 & 0.598 & 0.803 \\
+24 & 2 & 1257 & 2508 & 1.163 & 0.598 & 0.803 \\
+24 & 4 & 1133 & 2384 & 1.171 & 0.594 & 0.803 \\
+32 & 1 & 2827 & 4306 & 1.499 & 0.444 & 0.803 \\
+32 & 2 & 2268 & 3508 & 1.491 & 0.793 & 0.803 \\
+32 & 4 & 1984 & 3224 & 1.509 & 0.789 & 0.803 \\
+\bottomrule
+\end{tabular}
+\end{table}

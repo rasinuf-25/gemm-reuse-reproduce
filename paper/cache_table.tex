@@ -1,0 +1,17 @@
+\begin{table}[!t]
+\centering
+\caption{Accelerator cache counters from invocation to datapath completion, issue limit 4. Access and queue times are means.}
+\label{tab:cache}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rrrrrrrr}\toprule
+$N$ & $w$ & Loads & Stores & \shortstack{Access\\(ns)} & \shortstack{Queue\\(ns)} & \shortstack{Samples\\acc./queue} & \shortstack{Demand\\misses} \\ \midrule
+24 & 1 & 72 & 576 & 27.5 & 30.1 & 648/584 & 108 \\
+24 & 2 & 72 & 576 & 22.4 & 25.6 & 648/588 & 108 \\
+24 & 4 & 72 & 576 & 19.9 & 21.8 & 648/587 & 108 \\
+32 & 1 & 128 & 1,039 & 33.2 & 31.7 & 1,167/1,049 & 192 \\
+32 & 2 & 128 & 1,039 & 24.9 & 25.6 & 1,167/1,051 & 192 \\
+32 & 4 & 128 & 1,039 & 20.6 & 21.6 & 1,167/1,053 & 192 \\
+\bottomrule
+\end{tabular}
+\end{table}
