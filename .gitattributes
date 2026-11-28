@@ -1,0 +1,25 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.cfg text eol=lf
+*.patch text eol=lf
+Makefile text eol=lf
+*.md text eol=lf
+*.csv text eol=lf
+*.log text eol=lf
+*.ini text eol=lf
+*.txt text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+LICENSE text eol=lf
+
+# Preserve archived experiment bytes so SHA256SUMS survives checkout.
+results/cache_bandwidth/** -text
+results/reproductions/** -text
+results/diagnostics/graph_n24/** -text
+results/diagnostics/warm_n24/** -text
+results/provenance/** -text
+results/analysis/** -text
+results/paper_runs/** -text
+results/diagnostics/paper_*/** -text
+paper/** -text
