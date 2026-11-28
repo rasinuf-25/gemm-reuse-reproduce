@@ -8,6 +8,7 @@ behind the result tables and data plots.
 - `benchmarks/`: GEMM kernels (widths 1, 2, 4) and accelerator configurations
 - `patches/`: finite request queue and passive graph observer
 - `scripts/`: simulator setup, experiment runners, validators, tables, plots
+- `paper/final_paper.pdf`: the project report
 - `paper/experiment_data.json`: selects the data used for tables and plots
 - `results/`: only the summary files and run records those generators read
 
